@@ -1,0 +1,198 @@
+import os
+import numpy as np
+import pandas as pd
+from scipy.optimize import milp, Bounds, LinearConstraint
+
+# 1. 文件路径
+input_file = r"C:\Users\Eva\OneDrive - University of Glasgow\桌面\加油\C题\附件\附件1.xlsx"
+output_dir = r"C:\Users\Eva\Documents\Codex\2026-09-11\yue\outputs"
+os.makedirs(output_dir, exist_ok=True)
+
+# 2. 读取问题一输入
+raw = pd.read_excel(input_file)
+raw = raw.iloc[:144].copy()
+
+time_label = raw.iloc[:, 0].astype(str).to_numpy()
+price = pd.to_numeric(raw.iloc[:, 1], errors="coerce").to_numpy(float)
+load = pd.to_numeric(raw.iloc[:, 2], errors="coerce").to_numpy(float)
+
+if len(price) != 144:
+    raise ValueError("问题一应有144个十分钟时段")
+if not np.isfinite(price).all() or not np.isfinite(load).all():
+    raise ValueError("电价或负荷存在缺失值或非数值")
+
+# 3. 储能参数
+n = 144
+dt = 1.0 / 6.0
+eta = 0.90
+e_min = 1200.0
+e_max = 10800.0
+p_max = 5000.0
+e0 = 6000.0
+
+# 4. 变量排列
+# x = [c_0...c_143, d_0...d_143, g_0...g_143,
+#      E_0...E_144, u_0...u_143]
+ic = 0
+id_ = n
+ig = 2 * n
+ie = 3 * n
+iu = 3 * n + (n + 1)
+num_vars = iu + n
+
+# 5. 目标函数：sum(price[t] * g[t] * dt)
+objective = np.zeros(num_vars)
+objective[ig:ig + n] = price * dt
+
+# 6. 变量上下界
+lower = np.zeros(num_vars)
+upper = np.full(num_vars, np.inf)
+
+upper[ic:ic + n] = p_max       # 充电功率
+upper[id_:id_ + n] = p_max     # 放电功率
+upper[ig:ig + n] = load + p_max
+lower[ie:ie + n + 1] = e_min   # 储能量下界
+upper[ie:ie + n + 1] = e_max   # 储能量上界
+upper[iu:iu + n] = 1.0         # 二进制变量上界
+
+bounds = Bounds(lower, upper)
+
+# 7. 声明u_t为整数变量，并结合0/1上下界形成二进制变量
+integrality = np.zeros(num_vars, dtype=int)
+integrality[iu:iu + n] = 1
+
+# 8. 组装线性约束 A x 的上下界
+rows = []
+row_lower = []
+row_upper = []
+
+for t in range(n):
+    # 8.1 功率平衡：g_t - c_t + d_t = load_t
+    row = np.zeros(num_vars)
+    row[ig + t] = 1.0
+    row[ic + t] = -1.0
+    row[id_ + t] = 1.0
+    rows.append(row)
+    row_lower.append(load[t])
+    row_upper.append(load[t])
+
+    # 8.2 SOC状态转移：
+    # E_(t+1) - E_t - eta*c_t*dt + d_t*dt/eta = 0
+    row = np.zeros(num_vars)
+    row[ie + t + 1] = 1.0
+    row[ie + t] = -1.0
+    row[ic + t] = -eta * dt
+    row[id_ + t] = dt / eta
+    rows.append(row)
+    row_lower.append(0.0)
+    row_upper.append(0.0)
+
+    # 8.3 c_t <= p_max*u_t
+    row = np.zeros(num_vars)
+    row[ic + t] = 1.0
+    row[iu + t] = -p_max
+    rows.append(row)
+    row_lower.append(-np.inf)
+    row_upper.append(0.0)
+
+    # 8.4 d_t <= p_max*(1-u_t)
+    # 等价于 d_t + p_max*u_t <= p_max
+    row = np.zeros(num_vars)
+    row[id_ + t] = 1.0
+    row[iu + t] = p_max
+    rows.append(row)
+    row_lower.append(-np.inf)
+    row_upper.append(p_max)
+
+    # 8.5 放电不超过小区负荷：d_t <= load_t
+    row = np.zeros(num_vars)
+    row[id_ + t] = 1.0
+    rows.append(row)
+    row_lower.append(-np.inf)
+    row_upper.append(load[t])
+
+# 8.6 初始储能量和日末储能量
+for idx in [ie, ie + n]:
+    row = np.zeros(num_vars)
+    row[idx] = 1.0
+    rows.append(row)
+    row_lower.append(e0)
+    row_upper.append(e0)
+
+constraints = LinearConstraint(
+    np.vstack(rows),
+    np.array(row_lower),
+    np.array(row_upper),
+)
+
+# 9. 调用HiGHS求解MILP
+result = milp(
+    c=objective,
+    integrality=integrality,
+    bounds=bounds,
+    constraints=constraints,
+    options={"time_limit": 60},
+)
+
+if not result.success:
+    raise RuntimeError(f"MILP未成功求解：{result.message}")
+
+# 10. 读取最优解
+x = result.x
+charge = x[ic:ic + n]
+discharge = x[id_:id_ + n]
+grid = x[ig:ig + n]
+energy = x[ie:ie + n + 1]
+mode = np.rint(x[iu:iu + n]).astype(int)
+
+# 11. 计算逐时段费用和汇总指标
+period_cost = price * grid * dt
+total_cost = float(period_cost.sum())
+total_grid_energy = float((grid * dt).sum())
+baseline_cost = float((price * load * dt).sum())
+saving = baseline_cost - total_cost
+saving_rate = saving / baseline_cost
+
+# 12. 独立约束验证
+power_balance_error = np.max(np.abs(grid - (load + charge - discharge)))
+state_error = np.max(np.abs(
+    energy[1:] - (energy[:-1] + eta * charge * dt - discharge * dt / eta)
+))
+soc_lower_violation = np.sum(energy < e_min - 1e-6)
+soc_upper_violation = np.sum(energy > e_max + 1e-6)
+simultaneous_count = np.sum((charge > 1e-6) & (discharge > 1e-6))
+overload_count = np.sum(discharge > load + 1e-6)
+
+# 13. 保存完整144时段调度表
+schedule = pd.DataFrame({
+    "时间": time_label,
+    "电价_元每kWh": price,
+    "小区负荷_kW": load,
+    "充电功率_kW": charge,
+    "放电功率_kW": discharge,
+    "购电功率_kW": grid,
+    "时段费用_元": period_cost,
+    "储能电量_时段开始_kWh": energy[:-1],
+    "储能电量_时段结束_kWh": energy[1:],
+    "充放电状态": mode,
+})
+schedule.to_csv(
+    os.path.join(output_dir, "q1_milp_schedule.csv"),
+    index=False,
+    encoding="utf-8-sig",
+)
+
+print("求解状态：", result.message)
+print(f"全天购电费用：{total_cost:.4f} 元")
+print(f"无储能基准费用：{baseline_cost:.4f} 元")
+print(f"费用节省：{saving:.4f} 元，节省率：{saving_rate:.2%}")
+print(f"全天购电量：{total_grid_energy:.4f} kWh")
+print(f"最大购电功率：{grid.max():.4f} kW")
+print(f"功率平衡最大误差：{power_balance_error:.3e} kW")
+print(f"SOC递推最大误差：{state_error:.3e} kWh")
+print(f"SOC下限违规次数：{soc_lower_violation}")
+print(f"SOC上限违规次数：{soc_upper_violation}")
+print(f"同时充放电次数：{simultaneous_count}")
+print(f"放电超过负荷次数：{overload_count}")
+print(f"日末储能电量：{energy[-1]:.4f} kWh")
+```
